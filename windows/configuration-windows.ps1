@@ -1,6 +1,6 @@
 [CmdletBinding()]
 param(
-    [ValidateSet("", "packages", "win-bin", "git", "neovim")]
+    [ValidateSet("", "packages", "win-bin", "tray", "git", "neovim")]
     [string]$Module = "",
     [switch]$SkipPackages,
     [switch]$Upgrade
@@ -235,6 +235,49 @@ if ($Module -in @("", "win-bin")) {
         Copy-StandaloneFile -Source $tool -Destination $dest
     }
 
+    $pgenSrcDir = Join-Path $DotfilesDir "secrets\pgen"
+    if (Test-Path -LiteralPath (Join-Path $pgenSrcDir "pgen.go")) {
+        function Resolve-GoExe {
+            $cmd = Get-Command "go" -ErrorAction SilentlyContinue
+            if ($null -ne $cmd) { return $cmd.Source }
+
+            $machinePath = [Environment]::GetEnvironmentVariable("Path", "Machine")
+            $userPath = [Environment]::GetEnvironmentVariable("Path", "User")
+            $env:Path = @($machinePath, $userPath, $env:Path) -join ";"
+
+            $cmd = Get-Command "go" -ErrorAction SilentlyContinue
+            if ($null -ne $cmd) { return $cmd.Source }
+
+            foreach ($candidate in @(
+                "C:\Program Files\Go\bin\go.exe",
+                (Join-Path $env:LOCALAPPDATA "Programs\Go\bin\go.exe")
+            )) {
+                if (Test-Path -LiteralPath $candidate) { return $candidate }
+            }
+            return $null
+        }
+
+        $goExe = Resolve-GoExe
+        if ($null -eq $goExe -and -not $SkipPackages) {
+            Install-WingetPackages -PackageIds @("GoLang.Go")
+            $goExe = Resolve-GoExe
+        }
+        if ($null -eq $goExe) {
+            throw "go.exe was not found. Install GoLang.Go (winget) or run without -SkipPackages to build secrets\pgen."
+        }
+
+        $pgenDest = Join-Path $winBinDir "pgen.exe"
+        Push-Location -LiteralPath $pgenSrcDir
+        try {
+            & $goExe build -o $pgenDest .
+            if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $pgenDest)) {
+                throw "go build failed for pgen with exit code $LASTEXITCODE."
+            }
+        } finally {
+            Pop-Location
+        }
+    }
+
     $configScriptPath = Join-Path $WindowsDir "configuration-windows.ps1"
 
     $winupdCmd = @"
@@ -376,6 +419,143 @@ if exist "C:\Program Files\Git\mingw64\bin\git-askpass.exe" (
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File "%~dp0clashsync.ps1" %*
 '@
     Write-StandaloneFile -Path (Join-Path $winBinDir "clashsync.cmd") -Content $clashsyncCmd
+
+    $rebootLinuxPs1 = @'
+$ErrorActionPreference = "Stop"
+
+function Show-RebootError {
+    param([string]$Message)
+    [Console]::Error.WriteLine($Message)
+    try {
+        Add-Type -AssemblyName System.Windows.Forms
+        [void][System.Windows.Forms.MessageBox]::Show(
+            $Message,
+            "Reboot to Linux",
+            [System.Windows.Forms.MessageBoxButtons]::OK,
+            [System.Windows.Forms.MessageBoxIcon]::Error
+        )
+    } catch {}
+}
+
+$principal = New-Object Security.Principal.WindowsPrincipal([Security.Principal.WindowsIdentity]::GetCurrent())
+if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
+    $proc = Start-Process -FilePath "powershell.exe" -Verb RunAs -ArgumentList @(
+        "-NoProfile",
+        "-ExecutionPolicy", "Bypass",
+        "-WindowStyle", "Hidden",
+        "-File", "`"$PSCommandPath`""
+    ) -Wait -PassThru
+    exit $proc.ExitCode
+}
+
+try {
+    $rawLines = & bcdedit.exe /enum firmware 2>&1
+    if ($LASTEXITCODE -ne 0) {
+        throw "bcdedit /enum firmware failed with exit code $LASTEXITCODE."
+    }
+
+    $blocks = ($rawLines -join "`n") -split "(`r?`n){2,}"
+    $guidPattern = "\{[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\}"
+    $priority1Guid = $null
+    $priority2Guid = $null
+
+    foreach ($block in $blocks) {
+        if ([string]::IsNullOrWhiteSpace($block)) { continue }
+        if ($block -match "\{fwbootmgr\}|\{bootmgr\}|Windows Boot Manager|bootmgfw\.efi") { continue }
+
+        $m = [regex]::Match($block, $guidPattern)
+        if (-not $m.Success) { continue }
+        $guid = $m.Value
+
+        if ($null -eq $priority1Guid -and $block -match "(?i)Linux Boot Manager|systemd-boot|\bArch\b") {
+            $priority1Guid = $guid
+            break
+        }
+        if ($null -eq $priority2Guid -and $block -match "(?i)\\EFI\\(systemd|arch|linux|grub)|\b(Linux|GRUB|rEFInd)\b") {
+            $priority2Guid = $guid
+        }
+    }
+
+    $targetGuid = if ($null -ne $priority1Guid) { $priority1Guid } else { $priority2Guid }
+    if ([string]::IsNullOrWhiteSpace($targetGuid)) {
+        throw "No Linux UEFI boot entry found in bcdedit /enum firmware."
+    }
+
+    $setOut = & bcdedit.exe /set "{fwbootmgr}" bootsequence $targetGuid 2>&1
+    if ($LASTEXITCODE -ne 0) {
+        throw "bcdedit /set bootsequence failed for ${targetGuid}: $($setOut -join ' ')"
+    }
+
+    & shutdown.exe /r /t 0
+    if ($LASTEXITCODE -ne 0) {
+        throw "shutdown.exe /r /t 0 failed with exit code $LASTEXITCODE."
+    }
+} catch {
+    Show-RebootError -Message $_.Exception.Message
+    exit 1
+}
+'@
+    Write-StandaloneFile -Path (Join-Path $winBinDir "reboot-linux.ps1") -Content $rebootLinuxPs1
+
+    $rebootLinuxCmd = @'
+@echo off
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File "%~dp0reboot-linux.ps1" %*
+'@
+    Write-StandaloneFile -Path (Join-Path $winBinDir "reboot-linux.cmd") -Content $rebootLinuxCmd
+}
+
+if ($Module -in @("", "tray")) {
+    Write-Host "[module: tray]" -ForegroundColor Cyan
+    $winBinDir = Join-Path $env:USERPROFILE "win\bin"
+    Ensure-StandaloneDirectory -Path $winBinDir
+
+    $traySource = Join-Path $WindowsDir "tray\script-tray.c"
+    if (-not (Test-Path -LiteralPath $traySource)) {
+        throw "Tray source not found: $traySource"
+    }
+
+    $zigCmd = Get-Command "zig" -ErrorAction SilentlyContinue
+    if ($null -eq $zigCmd) {
+        $machinePath = [Environment]::GetEnvironmentVariable("Path", "Machine")
+        $userPath = [Environment]::GetEnvironmentVariable("Path", "User")
+        $env:Path = @($machinePath, $userPath, $env:Path) -join ";"
+        $zigCmd = Get-Command "zig" -ErrorAction SilentlyContinue
+    }
+    if ($null -eq $zigCmd) {
+        throw "zig was not found in PATH. Run packages module (zig.zig) first."
+    }
+
+    $tmpExe = Join-Path $winBinDir "script-tray.new.exe"
+    $destExe = Join-Path $winBinDir "script-tray.exe"
+    if (Test-Path -LiteralPath $tmpExe) {
+        Remove-Item -LiteralPath $tmpExe -Force
+    }
+
+    & $zigCmd.Source cc -Os -s -municode "-Wl,--subsystem,windows" $traySource -o $tmpExe -luser32 -lgdi32 -lshell32 -ldwmapi
+    if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $tmpExe)) {
+        throw "Failed to compile script-tray.c with zig cc (exit code $LASTEXITCODE)."
+    }
+
+    $running = @(Get-Process -Name "script-tray" -ErrorAction SilentlyContinue)
+    if ($running.Count -gt 0) {
+        $running | Stop-Process -Force -ErrorAction SilentlyContinue
+        for ($i = 0; $i -lt 20; $i++) {
+            if (@(Get-Process -Name "script-tray" -ErrorAction SilentlyContinue).Count -eq 0) {
+                break
+            }
+            Start-Sleep -Milliseconds 100
+        }
+    }
+
+    Move-Item -LiteralPath $tmpExe -Destination $destExe -Force
+
+    $runRegPath = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run"
+    if (-not (Test-Path -LiteralPath $runRegPath)) {
+        New-Item -Path $runRegPath -Force | Out-Null
+    }
+    New-ItemProperty -Path $runRegPath -Name "ScriptTray" -Value "`"$destExe`"" -PropertyType String -Force | Out-Null
+
+    Start-Process -FilePath $destExe -WorkingDirectory $winBinDir
 }
 
 if ($Module -in @("", "git")) {
@@ -405,7 +585,8 @@ if ($Module -in @("", "neovim")) {
             "junegunn.fzf",
             "BurntSushi.ripgrep.MSVC",
             "sharkdp.fd",
-            "zig.zig"
+            "zig.zig",
+            "GoLang.Go"
         )
     }
 

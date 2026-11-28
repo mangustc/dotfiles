@@ -18,7 +18,7 @@ Afterwards, if archscripts module is installed you can use `archupd`, `archconf`
 ## windows
 
 1. Run `windows\bootstrap-admin.bat` once on a fresh Windows install (requests Administrator once to enable Developer Mode, start `ssh-agent`, set UTC clock, unlock CPU boost, configure DNS/pagefile, and copy Zen Browser `policies.json`).
-2. Run `windows\configuration-windows.bat` (`windows\configuration-windows.ps1`) without Administrator privileges to install WinGet packages from `windows\packages-windows`, copy standalone configs (`.gitconfig`, GitHub CLI, Neovim), and populate `%USERPROFILE%\win\bin` (`winupd`, `wingit`, `winconf`, `dotgit`, `clashgit`, `clashsync`, `chres`, `pgen`).
+2. Run `windows\configuration-windows.bat` (`windows\configuration-windows.ps1`) without Administrator privileges to install WinGet packages from `windows\packages-windows`, copy standalone configs (`.gitconfig`, GitHub CLI, Neovim), and populate `%USERPROFILE%\win\bin` (`winupd`, `wingit`, `winconf`, `dotgit`, `clashgit`, `clashsync`, `chres`, `pgen`, `reboot-linux`, `script-tray`).
 
 ## structure
 

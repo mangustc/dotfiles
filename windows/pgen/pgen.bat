@@ -1,1 +1,2 @@
-pgen.exe | Clip
+@echo off
+"%~dp0pgen.exe" %* | clip
