@@ -31,7 +31,6 @@ config konsole
 config virt
 config zen-browser
 config discord
-config gaming
 config intellij-idea
 config telegram
 
