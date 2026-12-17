@@ -16,6 +16,7 @@ config plasma --nopasswd --autologin
 config fonts
 config fish --zellij
 config nvidia --rebar
+config bluetooth
 
 install_pkgs "$(trim_pkgs_file "./packages-$DOTFILES_HOST")"
 
